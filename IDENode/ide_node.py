@@ -5,11 +5,19 @@ from server import PromptServer
 from aiohttp import web
 import time
 import json
+import logging
 import re
 from functools import wraps
-import itertools
 import shutil
 import tempfile
+
+from .ide_paths import (
+    IdePathError,
+    available_languages,
+    resolve_code_path,
+    validate_filename,
+    validate_language,
+)
 
 # Directory node
 DIR_IDENODE = Path(__file__)
@@ -17,8 +25,8 @@ DIR_IDENODE = Path(__file__)
 # Directory with codes
 DIR_IDENODE_CODES = DIR_IDENODE.parents[1] / "web_alekpet_nodes" / "lib" / "idenode" / "codes"
 
-# Valid code save extensions
-VALID_FILE_CODE_EXTENSIONS = (".json")
+# Resolved codes directory, every file path from a request is checked against it
+CODES_ROOT = DIR_IDENODE_CODES.resolve()
 
 remove_type_name = re.compile(r"(\{.*\})", re.I | re.M)
 
@@ -32,61 +40,54 @@ PY_CODE = AnyType("*")
 IDEs_DICT = {}
 
 
-def isFileName(filename):
-    if (
-        not filename
-        or not isinstance(filename, str)
-        or filename.strip() == ""
-        or "/" in filename
-        or "\\" in filename
-        or ".." in filename
-    ):
-        print("Filename is incorrect")
-        return False
-    return True
-
-
 def getFilesInDir(folder, ext="*.json"):
     if not folder.exists():
         raise ValueError(f"[IDENode] Not found directory '{folder}'!")
 
-    list_files = [item.name for item in folder.rglob(ext) if not item.is_dir()]
+    list_files = [
+        item.name
+        for item in folder.rglob(ext)
+        if item.is_file() and not item.is_symlink()
+    ]
     return list_files
 
 
 # Get all codes
 @PromptServer.instance.routes.get("/alekpet/ide_node_get_codes")
-async def list_painter_assets(request):
+async def get_codes_files(request):
     try:
         codes = []
-        
-        for code in itertools.chain(os.scandir(DIR_IDENODE_CODES / "python"),os.scandir(DIR_IDENODE_CODES / "javascript")):
-            code_file = Path(code.path)
-            if not code_file.suffix.endswith(".json"):
-                continue
 
-            file_stat = os.stat(code.path)
+        for language in available_languages(CODES_ROOT):
+            for code_file in (CODES_ROOT / language).glob("*.json"):
+                if not code_file.is_file() or code_file.is_symlink():
+                    continue
 
-            try:
-                with open(code_file, "r", encoding="utf-8") as f:
-                    code_data = f.read()
+                try:
+                    code_data = code_file.read_text(encoding="utf-8", errors="replace")
+                    file_stat = code_file.stat()
+                except OSError:
+                    continue
 
-            except (OSError, AttributeError):
-                pass
-
-            codes.append(
-                {
-                    "filename": code.name,
-                    "code": code_data,
-                    "language": code_file.parent.name,
-                    "size": file_stat.st_size,
-                }
-            )
+                codes.append(
+                    {
+                        "filename": code_file.name,
+                        "code": code_data,
+                        "language": language,
+                        "size": file_stat.st_size,
+                    }
+                )
 
         codes.sort(key=lambda item: item["filename"], reverse=True)
         return web.json_response({"success": True, "codes": codes})
-    except OSError as e:
-        return web.json_response({"success": False, "error": str(e)}, status=500)
+    except IdePathError as e:
+        return web.json_response({"success": False, "error": str(e)}, status=e.status)
+    except OSError:
+        logging.exception("[IDENode] Failed to list the codes directory")
+        return web.json_response(
+            {"success": False, "error": "Failed to read the codes directory!"},
+            status=500,
+        )
 
 
 # Check javascript complete
@@ -112,230 +113,197 @@ async def check_js_complete(request):
 
 
 # ------------ START -> CODE MANAGER ------------
-def validate_ide_params(func):
-    @wraps(func)
-    async def wrapper(request, *args, **kwargs):
-        try:
-            language = request.match_info.get("language")
-            filename = request.match_info.get("filename")
+def ide_error(message, status=400):
+    return web.json_response({"status": "error", "message": message}, status=status)
 
-            if request.method == "POST" and request.has_body:
-                data = await request.json()
-                language = language or data.get("language")
-                filename = filename or data.get("filename")
 
-            if not isFileName(filename):
-                return web.json_response(
-                    {"status": "error", "message": "Filename code is incorrect!"}, status=400
+def validate_ide_params(extra_filenames=()):
+    """Validate the language (and file names) supplied by the HTTP client.
+
+    The code manager endpoints are reachable without authentication, so the
+    values used to build filesystem paths are validated once here and the
+    canonical values are stored on the request for the handler to use.
+    """
+
+    def decorator(func):
+        @wraps(func)
+        async def wrapper(request, *args, **kwargs):
+            try:
+                data = {}
+
+                if request.method == "POST" and request.can_read_body:
+                    try:
+                        payload = await request.json()
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        return ide_error("Invalid JSON body!")
+
+                    if not isinstance(payload, dict):
+                        return ide_error("Invalid JSON body!")
+
+                    data = payload
+
+                language = validate_language(
+                    request.match_info.get("language") or data.get("language") or "python",
+                    CODES_ROOT,
+                )
+                filename = validate_filename(
+                    request.match_info.get("filename") or data.get("filename")
                 )
 
-            if not language or not language.strip():
-                return web.json_response(
-                    {"status": "error", "message": "The programming language is incorrect!"}, status=400
-                )
+                validated = {
+                    "language": language,
+                    "filename": filename,
+                    "data": data,
+                }
 
-            return await func(request)
+                for key in extra_filenames:
+                    validated[key] = validate_filename(data.get(key))
 
-        except Exception as e:
-            return web.json_response(
-                {"status": "error", "message": f"Error: {str(e)}"}, status=500
-            )
-    return wrapper
+                request["ide"] = validated
+                return await func(request)
+
+            except IdePathError as error:
+                return ide_error(str(error), error.status)
+            except Exception:
+                logging.exception("[IDENode] Failed to handle %s", request.path)
+                return ide_error("Internal error!", status=500)
+
+        return wrapper
+
+    return decorator
 
 
 # Load codes
 @PromptServer.instance.routes.get("/alekpet/ide_node_load_codes/{language}")
 async def load_codes(request):
-    language = request.match_info.get("language", "python")
-    list_codes = getFilesInDir(DIR_IDENODE_CODES / language)
+    requested_language = request.match_info.get("language") or "python"
+
+    try:
+        language = validate_language(requested_language, CODES_ROOT)
+        list_codes = getFilesInDir(CODES_ROOT / language)
+    except IdePathError as e:
+        return web.json_response(
+            {
+                "status": "error",
+                "message": str(e),
+                "codes": [],
+                "language": requested_language,
+            },
+            status=e.status,
+        )
+    except (OSError, ValueError):
+        logging.exception("[IDENode] Failed to list the codes directory")
+        return web.json_response(
+            {
+                "status": "error",
+                "message": "Failed to read the codes directory!",
+                "codes": [],
+                "language": requested_language,
+            },
+            status=500,
+        )
 
     return web.json_response({"status": "Ok", "codes": list_codes, "language": language}, status=200)
 
 
-# Check file exists in directory
-@PromptServer.instance.routes.get("/alekpet/ide_node_check_exists/{language}/{filename}")
-@validate_ide_params
-async def check_exists(request):
-    try:
-        language = request.match_info.get("lang")
-        filename = request.match_info.get("filename")
-
-        is_file_exists = filename.strip() in getFilesInDir(DIR_IDENODE_CODES / language.strip())
-        return web.json_response(
-            {
-                "status": "Ok",
-                "exists": is_file_exists,
-                "message": f"Filename '{filename}' is {'exists' if is_file_exists else 'not exists'}!",
-            },
-            status=200
-            )
-
-    except Exception as e:
-        return web.json_response({"status": "error", "message": f"Error: {e}"}, status=500)
-
-
 # Save code in file
 @PromptServer.instance.routes.post("/alekpet/ide_node_save_code")
-@validate_ide_params
+@validate_ide_params()
 async def save_code(request):
+    ide = request["ide"]
+    language = ide["language"]
+    data = ide["data"]
+
+    save_path = resolve_code_path(language, ide["filename"], CODES_ROOT, add_json_suffix=True)
+
+    json_data = {
+        "language": language,
+        "inputs": data.get("inputs", []),
+        "outputs": data.get("outputs", []),
+        "code": data.get("code", ""),
+    }
+
     try:
-        json_data = await request.json()
-        inputs = json_data.get("inputs", [])
-        outputs = json_data.get("outputs", [])
-        code = json_data.get("code", "")
-        language = json_data.get("language", "python")
-        filename = json_data.get("filename")
-
-        json_data = {
-             "language": language,
-             "inputs": inputs,
-             "outputs": outputs,
-             "code": code,
-        }
-
-        save_path = DIR_IDENODE_CODES / language / filename
-
-        # Check valid extension
-        if not save_path.suffix.strip():
-             save_path = save_path.with_suffix('.json')
-
-        if not save_path.suffix.lower().strip() in VALID_FILE_CODE_EXTENSIONS:
-            return web.json_response(
-                {
-                    "status": "error",
-                    "message": f"Invalid file '{save_path.suffix.strip()}' extension! (valid extensions {','.join(VALID_FILE_CODE_EXTENSIONS)})",
-                },
-                status=200)
-
-
-        with open(save_path, "w+", encoding="utf-8", errors="replace") as file:
+        with open(save_path, "w", encoding="utf-8", errors="replace") as file:
             json.dump(json_data, file, ensure_ascii=False, indent=2)
 
-            list_codes = getFilesInDir(DIR_IDENODE_CODES / language)
-            return web.json_response(
-                {
-                    "status": "Ok",
-                    "codes": list_codes,
-                    "language": language,
-                    "message": f"Code from '{language}' save to '{save_path.name}' successfully!",
-                },
-                status=200,
-            )
+        list_codes = getFilesInDir(CODES_ROOT / language)
+    except OSError:
+        logging.exception("[IDENode] Failed to save the code file '%s'", save_path.name)
+        return ide_error("Failed to save the code file!", status=500)
 
-    except OSError as e:
-        return web.json_response(
+    return web.json_response(
         {
-            "status": "error",
-            "message": "Error: %s - %s." % (e.filename, e.strerror)
-        }, status=500
-    )
-    except Exception as e:
-        return web.json_response({
-            "status": "error",
-            "message": str(e)
-        }, status=500
+            "status": "Ok",
+            "codes": list_codes,
+            "language": language,
+            "message": f"Code from '{language}' save to '{save_path.name}' successfully!",
+        },
+        status=200,
     )
 
 
 # Remove file code
 @PromptServer.instance.routes.post("/alekpet/ide_node_remove_code")
-@validate_ide_params
+@validate_ide_params()
 async def remove_code(request):
+    ide = request["ide"]
+    language = ide["language"]
+    filename = ide["filename"]
+
+    path_file_name = resolve_code_path(language, filename, CODES_ROOT)
+
     try:
-        json_data = await request.json()
-        language = json_data.get("language", "python")
-        filename = json_data.get("filename")
+        if not path_file_name.is_file():
+            return ide_error(f"Filename '{filename}' not exists!", status=400)
 
-        pathFileName = DIR_IDENODE_CODES / language.strip() / filename
+        path_file_name.unlink(missing_ok=True)
+        list_codes = getFilesInDir(CODES_ROOT / language)
+    except OSError:
+        logging.exception("[IDENode] Failed to remove the code file '%s'", filename)
+        return ide_error("Failed to remove the code file!", status=500)
 
-        if pathFileName.exists():
-            pathFileName.unlink(missing_ok=True)
-
-            list_codes = getFilesInDir(DIR_IDENODE_CODES / language)
-            return web.json_response(
-                {
-                    "status": "Ok",
-                    "codes": list_codes,
-                    "message": f"Filename '{filename}' deleted successfully!",
-                },
-                status=200,
-            )
-        else:
-            return web.json_response(
-                {
-                    "status": "error",
-                    "message": f"Filename '{filename}' not exists!",
-                },
-                status=400,
-            )
-
-    except Exception as e:
-        return web.json_response(
-            {
-                "status": "error",
-                "message": f"Error: {e}"
-            }, status=500
+    return web.json_response(
+        {
+            "status": "Ok",
+            "codes": list_codes,
+            "message": f"Filename '{filename}' deleted successfully!",
+        },
+        status=200,
     )
 
 
 # Rename file code
 @PromptServer.instance.routes.post("/alekpet/ide_node_rename_code")
-@validate_ide_params
+@validate_ide_params(extra_filenames=("old_filename",))
 async def rename_code(request):
+    ide = request["ide"]
+    language = ide["language"]
+    old_filename = ide["old_filename"]
+    filename = ide["filename"]
+
+    old_path = resolve_code_path(language, old_filename, CODES_ROOT)
+    new_path = resolve_code_path(language, filename, CODES_ROOT, add_json_suffix=True)
+
     try:
-        json_data = await request.json()
-        language = json_data.get("language")
-        old_filename = json_data.get("old_filename")
-        filename = json_data.get("filename")
+        if not old_path.is_file():
+            return ide_error(f"Filename '{old_filename}' not exists!", status=400)
 
-        if not old_filename or not old_filename.strip():
-            return web.json_response(
-                {"status": "error", "message": "Old filename is incorrect!"}, status=400
-            )
+        old_path.rename(new_path)
+        list_codes = getFilesInDir(CODES_ROOT / language)
+    except OSError:
+        logging.exception(
+            "[IDENode] Failed to rename the code file '%s'", old_filename
+        )
+        return ide_error("Failed to rename the code file!", status=500)
 
-        pathOldFileName = DIR_IDENODE_CODES / language.strip() / old_filename
-        pathFileName = DIR_IDENODE_CODES / language.strip() / filename
-
-        # Check valid extension
-        if not pathFileName.suffix.strip():
-             pathFileName = pathFileName.with_suffix('.json')
-
-        if not pathFileName.suffix.lower().strip() in VALID_FILE_CODE_EXTENSIONS:
-            return web.json_response(
-                {
-                    "status": "error",
-                    "message": f"Invalid file '{pathFileName.suffix.strip()}' extension! (valid extensions {','.join(VALID_FILE_CODE_EXTENSIONS)})",
-                },
-                status=200)
-
-
-        if Path.exists(pathOldFileName):
-            pathOldFileName.rename(pathFileName)
-
-            list_codes = getFilesInDir(DIR_IDENODE_CODES / language)
-            return web.json_response(
-                {
-                    "status": "Ok",
-                    "codes": list_codes,
-                    "message": f"Filename '{old_filename}' has renamed to '{filename}' successfully!",
-                },
-                status=200,
-            )
-        else:
-            return web.json_response(
-                {
-                    "status": "error",
-                    "message": f"Filename '{pathOldFileName}' not exists!",
-                },
-                status=400,
-            )
-
-    except Exception as e:
-        return web.json_response(
-            {
-                "status": "error",
-                "message": f"Error: {e}"
-            }, status=500
+    return web.json_response(
+        {
+            "status": "Ok",
+            "codes": list_codes,
+            "message": f"Filename '{old_filename}' has renamed to '{filename}' successfully!",
+        },
+        status=200,
     )
 
 
