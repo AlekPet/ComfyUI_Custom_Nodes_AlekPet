@@ -59,3 +59,17 @@ custom_nodes
 4. Enter `git clone https://github.com/AlekPet/ComfyUI_Custom_Nodes_AlekPet.git`
 5. After this command be created folder ComfyUI_Custom_Nodes_AlekPet
 6. Run Comfyui....
+
+# Security
+
+This pack contains nodes that execute code and read/write local files, so
+ComfyUI with these nodes must not be reachable by untrusted clients.
+
+- ComfyUI does not authenticate HTTP routes registered by custom nodes. Run it
+  with `--listen 127.0.0.1` (the default) and connect through an SSH tunnel, a
+  VPN or a reverse proxy with authentication (nginx `auth_basic`, Caddy
+  `basic_auth`, Cloudflare Access).
+- With Docker, publish the port on loopback only: `-p 127.0.0.1:8188:8188`.
+- `IDENode` (and several other nodes) execute the code you put in the workflow.
+  Anyone who can run a prompt can execute code on the host by design.
+- Report vulnerabilities privately, see [SECURITY.md](SECURITY.md).

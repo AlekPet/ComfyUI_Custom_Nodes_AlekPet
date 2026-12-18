@@ -6,6 +6,8 @@
 
 # Changelog:
 
+- 2026.12.17: Security fix: the code manager now validates the language and file names and keeps every path inside the codes directory (CWE-22). Reported by Livio Victoriano (@Gammaeater).
+
 - 2026.10.04: Added a code manager and a default syntax highlighting theme setting.
 
 - 2026.10.03: Rewrite code, add error modal window to python language. Implemented slider "Update", on/off execute node and not used seed node, when need update every executed node.
@@ -29,6 +31,22 @@
 
 The `result` variable is used for output
 The F1 key in the editor brings up additional settings ([Default-Keyboard-Shortcuts](https://github.com/ajaxorg/ace/wiki/Default-Keyboard-Shortcuts))
+
+# Security
+
+IDE Node executes Python or JavaScript code from the workflow, and its code
+manager routes (`/alekpet/ide_node_*`) read, write, rename and delete files
+inside `web_alekpet_nodes/lib/idenode/codes`. These routes do not have
+authentication, so ComfyUI with this node pack must only be reachable by
+trusted clients: run it on `127.0.0.1` (the default), use an SSH tunnel, a VPN
+or a reverse proxy with authentication, and never expose it to the internet.
+Anyone who can send requests to ComfyUI can execute code on the host.
+
+Since version 1.3.1 the `language` and file names sent to the code manager are
+validated against the real language folders, and every resolved path is checked
+to stay inside the codes directory (CWE-22 path traversal fix). Earlier
+versions allowed an unauthenticated client to delete, overwrite or list files
+outside this folder. See [SECURITY.md](../SECURITY.md).
 
 # IDE Node workflows
 
